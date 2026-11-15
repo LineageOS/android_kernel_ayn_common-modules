@@ -1,0 +1,21 @@
+{
+  "comments": [
+    {
+      "unresolved": false,
+      "key": {
+        "uuid": "03cdb41f_d58034f4",
+        "filename": "/PATCHSET_LEVEL",
+        "patchSetId": 4
+      },
+      "lineNbr": 0,
+      "author": {
+        "id": 32253
+      },
+      "writtenOn": "2026-11-15T14:00:52Z",
+      "side": 1,
+      "message": "Works on Retroid Pocket 5\n\n```bash\nitsvixano@asus /media/samsung_ssd/los24/kernel/ayn/sxr2130p (HEAD detached at abf36736d)\n[ 15:00:22 ]\n\n$ ls -l techpack/ayn\nlrwxrwxrwx. 1 itsvixano itsvixano 21 Nov 15 11:45 techpack/ayn -\u003e ../../common-modules/\n```",
+      "revId": "730d2157c75ada66daec6bfdede778bb074fc41b",
+      "serverId": "1ec6b3db-b2c1-4fa4-84a2-4c7efe89ba71"
+    }
+  ]
+}
