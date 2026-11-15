@@ -1,5 +1,9 @@
 KDIR := $(TOP)/kernel_platform/common
 
+ifeq ($(strip $(MOORECHIP_ROOT)),)
+	MOORECHIP_ROOT := $(srctree)/techpack/ayn
+endif
+
 include $(MOORECHIP_ROOT)/config/gki_moorechip.conf
 LINUX_INC += -include $(MOORECHIP_ROOT)/config/gki_moorechipconf.h
 
