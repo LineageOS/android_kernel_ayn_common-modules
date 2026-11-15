@@ -4,8 +4,13 @@ ifeq ($(src),techpack/ayn)
 	MOORECHIP_ROOT := $(srctree)/$(src)
 endif
 
-include $(MOORECHIP_ROOT)/config/gki_moorechip.conf
-LINUX_INC += -include $(MOORECHIP_ROOT)/config/gki_moorechipconf.h
+ifeq ($(CONFIG_ARCH_KONA), y)
+	include $(MOORECHIP_ROOT)/config/gki_moorechipkona.conf
+	LINUX_INC += -include $(MOORECHIP_ROOT)/config/gki_moorechipkonaconf.h
+else
+	include $(MOORECHIP_ROOT)/config/gki_moorechip.conf
+	LINUX_INC += -include $(MOORECHIP_ROOT)/config/gki_moorechipconf.h
+endif
 
 LINUX_INC +=	-Iinclude/linux \
 		-Iinclude/linux/drm \
