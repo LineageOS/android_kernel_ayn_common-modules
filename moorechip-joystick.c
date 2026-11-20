@@ -747,6 +747,8 @@ static struct serdev_device_ops moorechip_joystick_ops = {
 
 static int moorechip_joystick_register_input(struct moorechip_driver *moorechip)
 {
+	if (moorechip->input)
+		input_unregister_device(moorechip->input);
 	moorechip->input = devm_input_allocate_device(&moorechip->serdev->dev);
 	if (!moorechip->input)
 		return -ENOMEM;
@@ -1268,15 +1270,28 @@ static ssize_t set_triggers(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
 	struct moorechip_driver *moorechip = dev_get_drvdata(dev);
+	int ret;
 
-	if (sysfs_streq("digital", buf))
+	if (sysfs_streq("digital", buf)) {
+		if (moorechip->trigger_mode == MOORECHIP_TRIGGER_MODE_DIGITAL)
+			return count;
 		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_DIGITAL;
-	else if (sysfs_streq("analog", buf))
+	} else if (sysfs_streq("analog", buf)) {
+		if (moorechip->trigger_mode == MOORECHIP_TRIGGER_MODE_ANALOG)
+			return count;
 		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_ANALOG;
-	else if (sysfs_streq("both", buf))
+	} else if (sysfs_streq("both", buf)) {
+		if (moorechip->trigger_mode == MOORECHIP_TRIGGER_MODE_BOTH)
+			return count;
 		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_BOTH;
-	else
+	} else {
 		return -EINVAL;
+	}
+
+	ret = moorechip_joystick_register_input(moorechip);
+
+	if (ret < 0)
+		return ret;
 
 	return count;
 }
