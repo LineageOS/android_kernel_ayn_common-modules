@@ -374,9 +374,15 @@ static s32 moorechip_map_trigger_val(struct moorechip_trigger_calib *cal, s32 va
 {
 	s32 min = cal->min;
 	s32 max = cal->max;
+	s32 dz;
 
 	if (max <= min)
 		return 0;
+
+	/* Ignore the outermost 5% of travel on both ends */
+	dz = (max - min) / 20;
+	min += dz;
+	max -= dz;
 
 	val = clamp(val, min, max);
 
