@@ -1020,18 +1020,27 @@ static int moorechip_register_panel_notifier_one(
 	struct device *dev = &moorechip->serdev->dev;
 	struct device_node *panel_node;
 	struct drm_panel *panel;
-	int ret;
+	int count, i, ret;
 
-	panel_node = of_parse_phandle(dev->of_node, property, 0);
-	if (!panel_node) {
+	count = of_count_phandle_with_args(dev->of_node, property, NULL);
+	if (count <= 0) {
 		if (!required)
 			return 0;
 		return dev_err_probe(dev, -ENODEV, "Missing %s phandle\n",
 					     property);
 	}
 
-	panel = of_drm_find_panel(panel_node);
-	of_node_put(panel_node);
+	for (i = 0; i < count; i++) {
+		panel_node = of_parse_phandle(dev->of_node, property, i);
+		if (!panel_node)
+			return -ENODEV;
+
+		panel = of_drm_find_panel(panel_node);
+		of_node_put(panel_node);
+		if (!IS_ERR(panel))
+			break;
+	}
+
 	if (IS_ERR(panel))
 		return dev_err_probe(dev, PTR_ERR(panel),
 				     "Failed to find joystick %s\n", property);
