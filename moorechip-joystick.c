@@ -153,6 +153,7 @@ struct moorechip_driver {
 	int boot_gpio;
 	int reset_gpio;
 	bool layout_xbox;
+	bool digital_triggers;
 	enum moorechip_trigger_mode trigger_mode;
 	int digital_trigger_threshold;
 	u8 seq;
@@ -370,11 +371,16 @@ static s32 moorechip_map_stick_val(struct moorechip_abs_calib *cal, s32 val)
 	return new_val;
 }
 
-static s32 moorechip_map_trigger_val(struct moorechip_trigger_calib *cal, s32 val)
+static s32 moorechip_map_trigger_val(struct moorechip_driver *moorechip,
+				     struct moorechip_trigger_calib *cal, s32 val)
 {
 	s32 min = cal->min;
 	s32 max = cal->max;
 	s32 dz;
+
+	/* Digital triggers report 0 when released and non-zero when pressed */
+	if (moorechip->digital_triggers)
+		return val ? MOORECHIP_MAX_TRIGGER_MAG : 0;
 
 	if (max <= min)
 		return 0;
@@ -639,9 +645,9 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 
 			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER)) {
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) {
-					bool last_active = moorechip_map_trigger_val(&moorechip->calib_trigger_left, last_keys->left_trigger) >
+					bool last_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, last_keys->left_trigger) >
 						moorechip->digital_trigger_threshold;
-					bool now_active = moorechip_map_trigger_val(&moorechip->calib_trigger_left, key_data->left_trigger) >
+					bool now_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, key_data->left_trigger) >
 						moorechip->digital_trigger_threshold;
 					if (last_active != now_active)
 						input_report_key(moorechip->input, BTN_TL2, now_active);
@@ -649,15 +655,15 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
 					if (last_keys->left_trigger != key_data->left_trigger)
 						input_report_abs(moorechip->input, ABS_Z,
-							moorechip_map_trigger_val(&moorechip->calib_trigger_left, key_data->left_trigger));
+							moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, key_data->left_trigger));
 				}
 			}
 
 			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER)) {
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) {
-					bool last_active = moorechip_map_trigger_val(&moorechip->calib_trigger_right, last_keys->right_trigger) >
+					bool last_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, last_keys->right_trigger) >
 						moorechip->digital_trigger_threshold;
-					bool now_active = moorechip_map_trigger_val(&moorechip->calib_trigger_right, key_data->right_trigger) >
+					bool now_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, key_data->right_trigger) >
 						moorechip->digital_trigger_threshold;
 					if (last_active != now_active)
 						input_report_key(moorechip->input, BTN_TR2, now_active);
@@ -665,7 +671,7 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
 					if (last_keys->right_trigger != key_data->right_trigger)
 						input_report_abs(moorechip->input, ABS_RZ,
-							moorechip_map_trigger_val(&moorechip->calib_trigger_right, key_data->right_trigger));
+							moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, key_data->right_trigger));
 				}
 			}
 
@@ -1531,6 +1537,7 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	of_property_read_u32(dev->of_node, "moorechip,trigger-left-max", &moorechip->calib_trigger_left.max);
 	of_property_read_u32(dev->of_node, "moorechip,trigger-right-min", &moorechip->calib_trigger_right.min);
 	of_property_read_u32(dev->of_node, "moorechip,trigger-right-max", &moorechip->calib_trigger_right.max);
+	moorechip->digital_triggers = of_property_read_bool(dev->of_node, "moorechip,digital-triggers");
 	moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_BOTH;
 	moorechip->digital_trigger_threshold = MOORECHIP_MAX_TRIGGER_MAG / 2;
 	moorechip->ignore_mask = 0;
