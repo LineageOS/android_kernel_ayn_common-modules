@@ -349,7 +349,7 @@ static s32 moorechip_map_stick_val(struct moorechip_abs_calib *cal, s32 val)
 	s32 min = cal->min;
 	s32 max = cal->max;
 	s32 dz = cal->deadzone;
-	s32 new_val;
+	s32 new_val, range;
 
 	if (dz < 0 || min >= center || max <= center)
 		return 0;
@@ -360,12 +360,17 @@ static s32 moorechip_map_stick_val(struct moorechip_abs_calib *cal, s32 val)
 	if (abs(val - center) <= dz)
 		return 0;
 
+	/* Saturate over the outermost 10% of travel */
 	if (val > center) {
+		range = max - center - dz;
+		range -= range / 10;
 		new_val = (val - center - dz) * -MOORECHIP_MAX_STICK_MAG;
-		new_val /= (max - center - dz);
+		new_val /= range;
 	} else {
+		range = center - min - dz;
+		range -= range / 10;
 		new_val = (center - val - dz) * MOORECHIP_MAX_STICK_MAG;
-		new_val /= (center - min - dz);
+		new_val /= range;
 	}
 	new_val = clamp(new_val, (s32)-MOORECHIP_MAX_STICK_MAG, (s32)MOORECHIP_MAX_STICK_MAG);
 	return new_val;
