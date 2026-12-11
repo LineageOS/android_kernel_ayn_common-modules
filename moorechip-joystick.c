@@ -399,44 +399,6 @@ static s32 moorechip_map_trigger_val(struct moorechip_driver *moorechip,
 	return (max - val) * MOORECHIP_MAX_TRIGGER_MAG / (max - min);
 }
 
-static void moorechip_report_trigger(struct moorechip_driver *moorechip,
-				     struct moorechip_trigger_calib *cal,
-				     unsigned int btn, unsigned int axis, s32 raw)
-{
-	s32 val = moorechip_map_trigger_val(moorechip, cal, raw);
-	bool pressed = val > moorechip->digital_trigger_threshold;
-
-	/* Input core drops repeated values; also flushes state on mode change */
-	input_report_key(moorechip->input, btn,
-			 (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) && pressed);
-
-	/* Mirror the button onto the axis in digital mode */
-	if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG)
-		input_report_abs(moorechip->input, axis, val);
-	else
-		input_report_abs(moorechip->input, axis,
-				 pressed ? MOORECHIP_MAX_TRIGGER_MAG : 0);
-}
-
-/* The MCU only sends packets on change, so re-report on settings changes */
-static void moorechip_flush_triggers(struct moorechip_driver *moorechip)
-{
-	struct moorechip_key_data *last_keys = &moorechip->last_keys;
-
-	if (!moorechip->input)
-		return;
-
-	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER))
-		moorechip_report_trigger(moorechip, &moorechip->calib_trigger_left,
-					 BTN_TL2, ABS_Z, last_keys->left_trigger);
-
-	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER))
-		moorechip_report_trigger(moorechip, &moorechip->calib_trigger_right,
-					 BTN_TR2, ABS_RZ, last_keys->right_trigger);
-
-	input_sync(moorechip->input);
-}
-
 static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 				     const unsigned char *buf, size_t len)
 {
@@ -685,13 +647,37 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 			if (changed_keys & MOORECHIP_BTN_BACK)
 				input_report_key(moorechip->input, KEY_BACK, !!(keys & MOORECHIP_BTN_BACK));
 
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER))
-				moorechip_report_trigger(moorechip, &moorechip->calib_trigger_left,
-							 BTN_TL2, ABS_Z, key_data->left_trigger);
+			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER)) {
+				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) {
+					bool last_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, last_keys->left_trigger) >
+						moorechip->digital_trigger_threshold;
+					bool now_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, key_data->left_trigger) >
+						moorechip->digital_trigger_threshold;
+					if (last_active != now_active)
+						input_report_key(moorechip->input, BTN_TL2, now_active);
+				}
+				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
+					if (last_keys->left_trigger != key_data->left_trigger)
+						input_report_abs(moorechip->input, ABS_Z,
+							moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_left, key_data->left_trigger));
+				}
+			}
 
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER))
-				moorechip_report_trigger(moorechip, &moorechip->calib_trigger_right,
-							 BTN_TR2, ABS_RZ, key_data->right_trigger);
+			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER)) {
+				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) {
+					bool last_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, last_keys->right_trigger) >
+						moorechip->digital_trigger_threshold;
+					bool now_active = moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, key_data->right_trigger) >
+						moorechip->digital_trigger_threshold;
+					if (last_active != now_active)
+						input_report_key(moorechip->input, BTN_TR2, now_active);
+				}
+				if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
+					if (last_keys->right_trigger != key_data->right_trigger)
+						input_report_abs(moorechip->input, ABS_RZ,
+							moorechip_map_trigger_val(moorechip, &moorechip->calib_trigger_right, key_data->right_trigger));
+				}
+			}
 
 			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_STICK)) {
 				if (last_keys->left_joystick_x != key_data->left_joystick_x)
@@ -819,10 +805,12 @@ static int moorechip_joystick_register_input(struct moorechip_driver *moorechip)
 	input_set_capability(moorechip->input, EV_KEY, KEY_SYSRQ);
 	input_set_capability(moorechip->input, EV_KEY, KEY_POWER);
 
-	input_set_abs_params(moorechip->input, ABS_Z,
-			     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
-	input_set_abs_params(moorechip->input, ABS_RZ,
-			     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+	if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
+		input_set_abs_params(moorechip->input, ABS_Z,
+				     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+		input_set_abs_params(moorechip->input, ABS_RZ,
+				     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+	}
 
 	input_set_abs_params(moorechip->input, ABS_X,
 			     -MOORECHIP_MAX_STICK_MAG, MOORECHIP_MAX_STICK_MAG,
@@ -1310,8 +1298,6 @@ static ssize_t set_triggers(struct device *dev, struct device_attribute *attr,
 	else
 		return -EINVAL;
 
-	moorechip_flush_triggers(moorechip);
-
 	return count;
 }
 
@@ -1350,7 +1336,6 @@ static ssize_t set_digital_trigger_threshold(struct device *dev, struct device_a
 		return -EINVAL;
 
 	moorechip->digital_trigger_threshold = threshold;
-	moorechip_flush_triggers(moorechip);
 
 	return count;
 }
