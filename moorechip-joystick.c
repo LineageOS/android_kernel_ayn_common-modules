@@ -174,6 +174,8 @@ struct moorechip_driver {
 	int m1_irq;
 	u32 m1_code;
 	struct mutex lock;
+	struct mutex input_mutex;
+	spinlock_t input_lock;
 	spinlock_t power_state_lock;
 	void *notifier_cookie;
 	void *notifier_cookie_sec;
@@ -404,35 +406,76 @@ static void moorechip_report_trigger(struct moorechip_driver *moorechip,
 				     unsigned int btn, unsigned int axis, s32 raw)
 {
 	s32 val = moorechip_map_trigger_val(moorechip, cal, raw);
-	bool pressed = val > moorechip->digital_trigger_threshold;
 
-	/* Input core drops repeated values; also flushes state on mode change */
-	input_report_key(moorechip->input, btn,
-			 (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) && pressed);
-
-	/* Mirror the button onto the axis in digital mode */
+	if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL)
+		input_report_key(moorechip->input, btn,
+				 val > moorechip->digital_trigger_threshold);
 	if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG)
 		input_report_abs(moorechip->input, axis, val);
-	else
-		input_report_abs(moorechip->input, axis,
-				 pressed ? MOORECHIP_MAX_TRIGGER_MAG : 0);
 }
 
-/* The MCU only sends packets on change, so re-report on settings changes */
-static void moorechip_flush_triggers(struct moorechip_driver *moorechip)
+/* Called with input_lock held */
+static void moorechip_report_status(struct moorechip_driver *moorechip,
+				    const struct moorechip_key_data *last_keys,
+				    const struct moorechip_key_data *key_data)
 {
-	struct moorechip_key_data *last_keys = &moorechip->last_keys;
+	u16 keys = key_data->keys;
+	u16 changed_keys = (last_keys->keys ^ keys) & ~moorechip->ignore_mask;
 
-	if (!moorechip->input)
-		return;
+	if (changed_keys & MOORECHIP_BTN_UP)
+		input_report_abs(moorechip->input, ABS_HAT0Y, -(!!(keys & MOORECHIP_BTN_UP)));
+	if (changed_keys & MOORECHIP_BTN_DOWN)
+		input_report_abs(moorechip->input, ABS_HAT0Y, !!(keys & MOORECHIP_BTN_DOWN));
+	if (changed_keys & MOORECHIP_BTN_LEFT)
+		input_report_abs(moorechip->input, ABS_HAT0X, -(!!(keys & MOORECHIP_BTN_LEFT)));
+	if (changed_keys & MOORECHIP_BTN_RIGHT)
+		input_report_abs(moorechip->input, ABS_HAT0X, !!(keys & MOORECHIP_BTN_RIGHT));
+	if (changed_keys & MOORECHIP_BTN_X)
+		input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_WEST : BTN_NORTH, !!(keys & MOORECHIP_BTN_X));
+	if (changed_keys & MOORECHIP_BTN_Y)
+		input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_NORTH : BTN_WEST, !!(keys & MOORECHIP_BTN_Y));
+	if (changed_keys & MOORECHIP_BTN_A)
+		input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_EAST: BTN_SOUTH, !!(keys & MOORECHIP_BTN_A));
+	if (changed_keys & MOORECHIP_BTN_B)
+		input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_SOUTH: BTN_EAST, !!(keys & MOORECHIP_BTN_B));
+	if (changed_keys & MOORECHIP_BTN_TL)
+		input_report_key(moorechip->input, BTN_TL, !!(keys & MOORECHIP_BTN_TL));
+	if (changed_keys & MOORECHIP_BTN_TR)
+		input_report_key(moorechip->input, BTN_TR, !!(keys & MOORECHIP_BTN_TR));
+	if (changed_keys & MOORECHIP_BTN_SELECT)
+		input_report_key(moorechip->input, BTN_SELECT, !!(keys & MOORECHIP_BTN_SELECT));
+	if (changed_keys & MOORECHIP_BTN_START)
+		input_report_key(moorechip->input, BTN_START, !!(keys & MOORECHIP_BTN_START));
+	if (changed_keys & MOORECHIP_BTN_THUMBL)
+		input_report_key(moorechip->input, BTN_THUMBL, !!(keys & MOORECHIP_BTN_THUMBL));
+	if (changed_keys & MOORECHIP_BTN_THUMBR)
+		input_report_key(moorechip->input, BTN_THUMBR, !!(keys & MOORECHIP_BTN_THUMBR));
+	if (changed_keys & MOORECHIP_BTN_HOME)
+		input_report_key(moorechip->input, KEY_HOME, !!(keys & MOORECHIP_BTN_HOME));
+	if (changed_keys & MOORECHIP_BTN_BACK)
+		input_report_key(moorechip->input, KEY_BACK, !!(keys & MOORECHIP_BTN_BACK));
 
 	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER))
 		moorechip_report_trigger(moorechip, &moorechip->calib_trigger_left,
-					 BTN_TL2, ABS_Z, last_keys->left_trigger);
+					 BTN_TL2, ABS_Z, key_data->left_trigger);
 
 	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER))
 		moorechip_report_trigger(moorechip, &moorechip->calib_trigger_right,
-					 BTN_TR2, ABS_RZ, last_keys->right_trigger);
+					 BTN_TR2, ABS_RZ, key_data->right_trigger);
+
+	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_STICK)) {
+		if (last_keys->left_joystick_x != key_data->left_joystick_x)
+			input_report_abs(moorechip->input, ABS_X, moorechip_map_stick_val(&moorechip->calib_stick_left.x, key_data->left_joystick_x));
+		if (last_keys->left_joystick_y != key_data->left_joystick_y)
+			input_report_abs(moorechip->input, ABS_Y, moorechip_map_stick_val(&moorechip->calib_stick_left.y, key_data->left_joystick_y));
+	}
+
+	if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_STICK)) {
+		if (last_keys->right_joystick_x != key_data->right_joystick_x)
+			input_report_abs(moorechip->input, ABS_RX, moorechip_map_stick_val(&moorechip->calib_stick_right.x, key_data->right_joystick_x));
+		if (last_keys->right_joystick_y != key_data->right_joystick_y)
+			input_report_abs(moorechip->input, ABS_RY, moorechip_map_stick_val(&moorechip->calib_stick_right.y, key_data->right_joystick_y));
+	}
 
 	input_sync(moorechip->input);
 }
@@ -641,75 +684,18 @@ static int moorechip_joystick_receive_buf(struct serdev_device *serdev,
 		{
 			struct moorechip_key_data *last_keys = &moorechip->last_keys;
 			const struct moorechip_key_data *key_data = (const struct moorechip_key_data *) &buf[sizeof(struct moorechip_header)];
-			u16 changed_keys;
-			u16 keys;
+			unsigned long flags;
 
 			if (hdr->datalen != sizeof(*key_data)) {
 				dev_err(dev, "Unexpected packet length for status!\n");
 				return packetlen; // return packetlen here, to flush out the buffer
 			}
 
-			keys = key_data->keys;
-			changed_keys = (last_keys->keys ^ keys) & ~moorechip->ignore_mask;
-
-			if (changed_keys & MOORECHIP_BTN_UP)
-				input_report_abs(moorechip->input, ABS_HAT0Y, -(!!(keys & MOORECHIP_BTN_UP)));
-			if (changed_keys & MOORECHIP_BTN_DOWN)
-				input_report_abs(moorechip->input, ABS_HAT0Y, !!(keys & MOORECHIP_BTN_DOWN));
-			if (changed_keys & MOORECHIP_BTN_LEFT)
-				input_report_abs(moorechip->input, ABS_HAT0X, -(!!(keys & MOORECHIP_BTN_LEFT)));
-			if (changed_keys & MOORECHIP_BTN_RIGHT)
-				input_report_abs(moorechip->input, ABS_HAT0X, !!(keys & MOORECHIP_BTN_RIGHT));
-			if (changed_keys & MOORECHIP_BTN_X)
-				input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_WEST : BTN_NORTH, !!(keys & MOORECHIP_BTN_X));
-			if (changed_keys & MOORECHIP_BTN_Y)
-				input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_NORTH : BTN_WEST, !!(keys & MOORECHIP_BTN_Y));
-			if (changed_keys & MOORECHIP_BTN_A)
-				input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_EAST: BTN_SOUTH, !!(keys & MOORECHIP_BTN_A));
-			if (changed_keys & MOORECHIP_BTN_B)
-				input_report_key(moorechip->input, moorechip->layout_xbox ? BTN_SOUTH: BTN_EAST, !!(keys & MOORECHIP_BTN_B));
-			if (changed_keys & MOORECHIP_BTN_TL)
-				input_report_key(moorechip->input, BTN_TL, !!(keys & MOORECHIP_BTN_TL));
-			if (changed_keys & MOORECHIP_BTN_TR)
-				input_report_key(moorechip->input, BTN_TR, !!(keys & MOORECHIP_BTN_TR));
-			if (changed_keys & MOORECHIP_BTN_SELECT)
-				input_report_key(moorechip->input, BTN_SELECT, !!(keys & MOORECHIP_BTN_SELECT));
-			if (changed_keys & MOORECHIP_BTN_START)
-				input_report_key(moorechip->input, BTN_START, !!(keys & MOORECHIP_BTN_START));
-			if (changed_keys & MOORECHIP_BTN_THUMBL)
-				input_report_key(moorechip->input, BTN_THUMBL, !!(keys & MOORECHIP_BTN_THUMBL));
-			if (changed_keys & MOORECHIP_BTN_THUMBR)
-				input_report_key(moorechip->input, BTN_THUMBR, !!(keys & MOORECHIP_BTN_THUMBR));
-			if (changed_keys & MOORECHIP_BTN_HOME)
-				input_report_key(moorechip->input, KEY_HOME, !!(keys & MOORECHIP_BTN_HOME));
-			if (changed_keys & MOORECHIP_BTN_BACK)
-				input_report_key(moorechip->input, KEY_BACK, !!(keys & MOORECHIP_BTN_BACK));
-
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_TRIGGER))
-				moorechip_report_trigger(moorechip, &moorechip->calib_trigger_left,
-							 BTN_TL2, ABS_Z, key_data->left_trigger);
-
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_TRIGGER))
-				moorechip_report_trigger(moorechip, &moorechip->calib_trigger_right,
-							 BTN_TR2, ABS_RZ, key_data->right_trigger);
-
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_LEFT_STICK)) {
-				if (last_keys->left_joystick_x != key_data->left_joystick_x)
-					input_report_abs(moorechip->input, ABS_X, moorechip_map_stick_val(&moorechip->calib_stick_left.x, key_data->left_joystick_x));
-				if (last_keys->left_joystick_y != key_data->left_joystick_y)
-					input_report_abs(moorechip->input, ABS_Y, moorechip_map_stick_val(&moorechip->calib_stick_left.y, key_data->left_joystick_y));
-			}
-
-			if (!(moorechip->ignore_mask & MOORECHIP_IGNORE_RIGHT_STICK)) {
-				if (last_keys->right_joystick_x != key_data->right_joystick_x)
-					input_report_abs(moorechip->input, ABS_RX, moorechip_map_stick_val(&moorechip->calib_stick_right.x, key_data->right_joystick_x));
-				if (last_keys->right_joystick_y != key_data->right_joystick_y)
-					input_report_abs(moorechip->input, ABS_RY, moorechip_map_stick_val(&moorechip->calib_stick_right.y, key_data->right_joystick_y));
-			}
-
-			input_sync(moorechip->input);
-
+			spin_lock_irqsave(&moorechip->input_lock, flags);
+			if (moorechip->input)
+				moorechip_report_status(moorechip, last_keys, key_data);
 			memcpy(last_keys, key_data, sizeof(*key_data));
+			spin_unlock_irqrestore(&moorechip->input_lock, flags);
 		}
 	}
 
@@ -720,10 +706,9 @@ static irqreturn_t moorechip_gpio_isr(int irq, void *dev_id)
 {
 	struct moorechip_driver *moorechip = dev_id;
 	struct gpio_desc *key;
+	unsigned long flags;
 	u32 code;
-
-	if (!moorechip->input)
-		return IRQ_HANDLED;
+	int value;
 
 	if (irq == moorechip->m0_irq) {
 		code = moorechip->m0_code;
@@ -745,28 +730,36 @@ static irqreturn_t moorechip_gpio_isr(int irq, void *dev_id)
 	else if (code == BTN_EAST)
 		code = moorechip->layout_xbox ? BTN_SOUTH : BTN_EAST;
 
+	value = gpiod_get_value_cansleep(key);
+
+	spin_lock_irqsave(&moorechip->input_lock, flags);
+	if (!moorechip->input)
+		goto out;
+
 	switch (code) {
 	case BTN_DPAD_LEFT:
-		input_report_abs(moorechip->input, ABS_HAT0X, -gpiod_get_value_cansleep(key));
+		input_report_abs(moorechip->input, ABS_HAT0X, -value);
 		break;
 
 	case BTN_DPAD_RIGHT:
-		input_report_abs(moorechip->input, ABS_HAT0X, gpiod_get_value_cansleep(key));
+		input_report_abs(moorechip->input, ABS_HAT0X, value);
 		break;
 
 	case BTN_DPAD_UP:
-		input_report_abs(moorechip->input, ABS_HAT0Y, -gpiod_get_value_cansleep(key));
+		input_report_abs(moorechip->input, ABS_HAT0Y, -value);
 		break;
 
 	case BTN_DPAD_DOWN:
-		input_report_abs(moorechip->input, ABS_HAT0Y, gpiod_get_value_cansleep(key));
+		input_report_abs(moorechip->input, ABS_HAT0Y, value);
 		break;
 
 	default:
-		input_report_key(moorechip->input, code, gpiod_get_value_cansleep(key));
+		input_report_key(moorechip->input, code, value);
 	}
 
 	input_sync(moorechip->input);
+out:
+	spin_unlock_irqrestore(&moorechip->input_lock, flags);
 
 	return IRQ_HANDLED;
 }
@@ -775,70 +768,153 @@ static struct serdev_device_ops moorechip_joystick_ops = {
 	.receive_buf = moorechip_joystick_receive_buf,
 };
 
-static int moorechip_joystick_register_input(struct moorechip_driver *moorechip)
+static bool moorechip_m_key_maps_to(struct moorechip_driver *moorechip, u32 code)
 {
-	moorechip->input = devm_input_allocate_device(&moorechip->serdev->dev);
-	if (!moorechip->input)
-		return -ENOMEM;
-	moorechip->input->id.bustype = BUS_VIRTUAL;
-	moorechip->input->id.vendor = USB_VENDOR_ID_MICROSOFT;
-	moorechip->input->id.product = USB_DEVICE_ID_MICROSOFT_XBOX_360_PAD;
-	moorechip->input->id.version = 0x1234;
-	moorechip->input->name = "Xbox Wireless Controller";
-	moorechip->input->uniq = "moorechip";
-	input_set_drvdata(moorechip->input, moorechip);
+	return (moorechip->m0_key && moorechip->m0_code == code) ||
+	       (moorechip->m1_key && moorechip->m1_code == code);
+}
 
-	input_set_abs_params(moorechip->input, ABS_HAT0X, -1, 1, 0, 0);
-	input_set_abs_params(moorechip->input, ABS_HAT0Y, -1, 1, 0, 0);
-	input_set_capability(moorechip->input, EV_KEY, BTN_NORTH);
-	input_set_capability(moorechip->input, EV_KEY, BTN_WEST);
-	input_set_capability(moorechip->input, EV_KEY, BTN_EAST);
-	input_set_capability(moorechip->input, EV_KEY, BTN_SOUTH);
-	input_set_capability(moorechip->input, EV_KEY, BTN_TL);
-	input_set_capability(moorechip->input, EV_KEY, BTN_TR);
-	input_set_capability(moorechip->input, EV_KEY, BTN_SELECT);
-	input_set_capability(moorechip->input, EV_KEY, BTN_START);
-	input_set_capability(moorechip->input, EV_KEY, BTN_THUMBL);
-	input_set_capability(moorechip->input, EV_KEY, BTN_THUMBR);
-	input_set_capability(moorechip->input, EV_KEY, KEY_HOME);
-	input_set_capability(moorechip->input, EV_KEY, KEY_BACK);
-	input_set_capability(moorechip->input, EV_KEY, BTN_TL2);
-	input_set_capability(moorechip->input, EV_KEY, BTN_TR2);
+static bool moorechip_wants_trigger_key(struct moorechip_driver *moorechip, u32 code)
+{
+	return (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_DIGITAL) ||
+	       moorechip_m_key_maps_to(moorechip, code);
+}
+
+static struct input_dev *moorechip_create_input(struct moorechip_driver *moorechip)
+{
+	struct input_dev *input;
+
+	input = input_allocate_device();
+	if (!input)
+		return NULL;
+	input->dev.parent = &moorechip->serdev->dev;
+	input->id.bustype = BUS_VIRTUAL;
+	input->id.vendor = USB_VENDOR_ID_MICROSOFT;
+	input->id.product = USB_DEVICE_ID_MICROSOFT_XBOX_360_PAD;
+	input->id.version = 0x1234;
+	input->name = "Xbox Wireless Controller";
+	input->uniq = "moorechip";
+	input_set_drvdata(input, moorechip);
+
+	input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+	input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
+	input_set_capability(input, EV_KEY, BTN_NORTH);
+	input_set_capability(input, EV_KEY, BTN_WEST);
+	input_set_capability(input, EV_KEY, BTN_EAST);
+	input_set_capability(input, EV_KEY, BTN_SOUTH);
+	input_set_capability(input, EV_KEY, BTN_TL);
+	input_set_capability(input, EV_KEY, BTN_TR);
+	input_set_capability(input, EV_KEY, BTN_SELECT);
+	input_set_capability(input, EV_KEY, BTN_START);
+	input_set_capability(input, EV_KEY, BTN_THUMBL);
+	input_set_capability(input, EV_KEY, BTN_THUMBR);
+	input_set_capability(input, EV_KEY, KEY_HOME);
+	input_set_capability(input, EV_KEY, KEY_BACK);
 
 	// Additional mappable options
-	input_set_capability(moorechip->input, EV_KEY, BTN_C);
-	input_set_capability(moorechip->input, EV_KEY, BTN_Z);
-	input_set_capability(moorechip->input, EV_KEY, BTN_MODE);
-	input_set_capability(moorechip->input, EV_KEY, KEY_ASSISTANT);
-	input_set_capability(moorechip->input, EV_KEY, KEY_APPSELECT);
-	input_set_capability(moorechip->input, EV_KEY, KEY_DO_NOT_DISTURB);
-	input_set_capability(moorechip->input, EV_KEY, KEY_BRIGHTNESSDOWN);
-	input_set_capability(moorechip->input, EV_KEY, KEY_BRIGHTNESSUP);
-	input_set_capability(moorechip->input, EV_KEY, KEY_VOLUMEDOWN);
-	input_set_capability(moorechip->input, EV_KEY, KEY_VOLUMEUP);
-	input_set_capability(moorechip->input, EV_KEY, KEY_SYSRQ);
-	input_set_capability(moorechip->input, EV_KEY, KEY_POWER);
+	input_set_capability(input, EV_KEY, BTN_C);
+	input_set_capability(input, EV_KEY, BTN_Z);
+	input_set_capability(input, EV_KEY, BTN_MODE);
+	input_set_capability(input, EV_KEY, KEY_ASSISTANT);
+	input_set_capability(input, EV_KEY, KEY_APPSELECT);
+	input_set_capability(input, EV_KEY, KEY_DO_NOT_DISTURB);
+	input_set_capability(input, EV_KEY, KEY_BRIGHTNESSDOWN);
+	input_set_capability(input, EV_KEY, KEY_BRIGHTNESSUP);
+	input_set_capability(input, EV_KEY, KEY_VOLUMEDOWN);
+	input_set_capability(input, EV_KEY, KEY_VOLUMEUP);
+	input_set_capability(input, EV_KEY, KEY_SYSRQ);
+	input_set_capability(input, EV_KEY, KEY_POWER);
 
-	input_set_abs_params(moorechip->input, ABS_Z,
-			     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
-	input_set_abs_params(moorechip->input, ABS_RZ,
-			     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+	/* Only advertise the trigger events the current mode reports */
+	if (moorechip_wants_trigger_key(moorechip, BTN_TL2))
+		input_set_capability(input, EV_KEY, BTN_TL2);
+	if (moorechip_wants_trigger_key(moorechip, BTN_TR2))
+		input_set_capability(input, EV_KEY, BTN_TR2);
+	if (moorechip->trigger_mode & MOORECHIP_TRIGGER_MODE_ANALOG) {
+		input_set_abs_params(input, ABS_Z,
+				     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+		input_set_abs_params(input, ABS_RZ,
+				     0, MOORECHIP_MAX_TRIGGER_MAG, 0, 0);
+	}
 
-	input_set_abs_params(moorechip->input, ABS_X,
+	input_set_abs_params(input, ABS_X,
 			     -MOORECHIP_MAX_STICK_MAG, MOORECHIP_MAX_STICK_MAG,
 			     MOORECHIP_STICK_FUZZ, MOORECHIP_STICK_FLAT);
-	input_set_abs_params(moorechip->input, ABS_Y,
+	input_set_abs_params(input, ABS_Y,
 			     -MOORECHIP_MAX_STICK_MAG, MOORECHIP_MAX_STICK_MAG,
 			     MOORECHIP_STICK_FUZZ, MOORECHIP_STICK_FLAT);
 
-	input_set_abs_params(moorechip->input, ABS_RX,
+	input_set_abs_params(input, ABS_RX,
 			     -MOORECHIP_MAX_STICK_MAG, MOORECHIP_MAX_STICK_MAG,
 			     MOORECHIP_STICK_FUZZ, MOORECHIP_STICK_FLAT);
-	input_set_abs_params(moorechip->input, ABS_RY,
+	input_set_abs_params(input, ABS_RY,
 			     -MOORECHIP_MAX_STICK_MAG, MOORECHIP_MAX_STICK_MAG,
 			     MOORECHIP_STICK_FUZZ, MOORECHIP_STICK_FLAT);
 
-	return input_register_device(moorechip->input);
+	return input;
+}
+
+static void moorechip_remove_input(struct moorechip_driver *moorechip)
+{
+	struct input_dev *old;
+	unsigned long flags;
+
+	spin_lock_irqsave(&moorechip->input_lock, flags);
+	old = moorechip->input;
+	moorechip->input = NULL;
+	spin_unlock_irqrestore(&moorechip->input_lock, flags);
+
+	if (old)
+		input_unregister_device(old);
+}
+
+/* Capabilities can't change once registered, so replace the input device */
+static int moorechip_update_input(struct moorechip_driver *moorechip)
+{
+	struct moorechip_key_data none = { 0 };
+	struct input_dev *input;
+	unsigned long flags;
+	int ret;
+
+	lockdep_assert_held(&moorechip->input_mutex);
+
+	input = moorechip_create_input(moorechip);
+	if (!input)
+		return -ENOMEM;
+
+	moorechip_remove_input(moorechip);
+
+	ret = input_register_device(input);
+	if (ret) {
+		dev_err(&moorechip->serdev->dev,
+			"Failed to register input device: %d\n", ret);
+		input_free_device(input);
+		return ret;
+	}
+
+	/* The MCU only sends packets on change, so report the current state */
+	spin_lock_irqsave(&moorechip->input_lock, flags);
+	moorechip->input = input;
+	moorechip_report_status(moorechip, &none, &moorechip->last_keys);
+	spin_unlock_irqrestore(&moorechip->input_lock, flags);
+
+	return 0;
+}
+
+static int moorechip_update_trigger_keys(struct moorechip_driver *moorechip)
+{
+	int ret = 0;
+
+	mutex_lock(&moorechip->input_mutex);
+	if (moorechip->input &&
+	    (moorechip_wants_trigger_key(moorechip, BTN_TL2) !=
+		     !!test_bit(BTN_TL2, moorechip->input->keybit) ||
+	     moorechip_wants_trigger_key(moorechip, BTN_TR2) !=
+		     !!test_bit(BTN_TR2, moorechip->input->keybit)))
+		ret = moorechip_update_input(moorechip);
+	mutex_unlock(&moorechip->input_mutex);
+
+	return ret;
 }
 
 static void moorechip_joystick_power_off_locked(
@@ -1300,19 +1376,29 @@ static ssize_t set_triggers(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
 	struct moorechip_driver *moorechip = dev_get_drvdata(dev);
+	enum moorechip_trigger_mode mode;
+	unsigned long flags;
+	int ret = 0;
 
 	if (sysfs_streq("digital", buf))
-		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_DIGITAL;
+		mode = MOORECHIP_TRIGGER_MODE_DIGITAL;
 	else if (sysfs_streq("analog", buf))
-		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_ANALOG;
+		mode = MOORECHIP_TRIGGER_MODE_ANALOG;
 	else if (sysfs_streq("both", buf))
-		moorechip->trigger_mode = MOORECHIP_TRIGGER_MODE_BOTH;
+		mode = MOORECHIP_TRIGGER_MODE_BOTH;
 	else
 		return -EINVAL;
 
-	moorechip_flush_triggers(moorechip);
+	mutex_lock(&moorechip->input_mutex);
+	if (mode != moorechip->trigger_mode) {
+		spin_lock_irqsave(&moorechip->input_lock, flags);
+		moorechip->trigger_mode = mode;
+		spin_unlock_irqrestore(&moorechip->input_lock, flags);
+		ret = moorechip_update_input(moorechip);
+	}
+	mutex_unlock(&moorechip->input_mutex);
 
-	return count;
+	return ret ? ret : count;
 }
 
 static ssize_t get_triggers(struct device *dev, struct device_attribute *attr,
@@ -1344,13 +1430,19 @@ static ssize_t set_digital_trigger_threshold(struct device *dev, struct device_a
 				     const char *buf, size_t count)
 {
 	struct moorechip_driver *moorechip = dev_get_drvdata(dev);
+	unsigned long flags;
 	int threshold;
 
 	if (kstrtoint(buf, 10, &threshold) || threshold < 0 || threshold > MOORECHIP_MAX_TRIGGER_MAG)
 		return -EINVAL;
 
+	spin_lock_irqsave(&moorechip->input_lock, flags);
 	moorechip->digital_trigger_threshold = threshold;
-	moorechip_flush_triggers(moorechip);
+	/* The MCU only sends packets on change, so report the current state */
+	if (moorechip->input)
+		moorechip_report_status(moorechip, &moorechip->last_keys,
+					&moorechip->last_keys);
+	spin_unlock_irqrestore(&moorechip->input_lock, flags);
 
 	return count;
 }
@@ -1461,8 +1553,15 @@ static ssize_t set_m0_function(struct device *dev, struct device_attribute *attr
 			       const char *buf, size_t count)
 {
 	struct moorechip_driver *moorechip = dev_get_drvdata(dev);
+	ssize_t ret;
 
-	return moorechip_set_function(buf, count, &moorechip->m0_code);
+	ret = moorechip_set_function(buf, count, &moorechip->m0_code);
+	if (ret < 0)
+		return ret;
+
+	ret = moorechip_update_trigger_keys(moorechip);
+
+	return ret ? ret : count;
 }
 
 static ssize_t get_m0_function(struct device *dev, struct device_attribute *attr,
@@ -1478,8 +1577,15 @@ static ssize_t set_m1_function(struct device *dev, struct device_attribute *attr
 			       const char *buf, size_t count)
 {
 	struct moorechip_driver *moorechip = dev_get_drvdata(dev);
+	ssize_t ret;
 
-	return moorechip_set_function(buf, count, &moorechip->m1_code);
+	ret = moorechip_set_function(buf, count, &moorechip->m1_code);
+	if (ret < 0)
+		return ret;
+
+	ret = moorechip_update_trigger_keys(moorechip);
+
+	return ret ? ret : count;
 }
 
 static ssize_t get_m1_function(struct device *dev, struct device_attribute *attr,
@@ -1526,6 +1632,8 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 
 	moorechip->serdev = serdev;
 	mutex_init(&moorechip->lock);
+	mutex_init(&moorechip->input_mutex);
+	spin_lock_init(&moorechip->input_lock);
 	spin_lock_init(&moorechip->power_state_lock);
 	INIT_WORK(&moorechip->power_work, moorechip_power_work);
 	moorechip->panel_on[0] = true;
@@ -1666,7 +1774,9 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 		}
 	}
 
-	ret = moorechip_joystick_register_input(moorechip);
+	mutex_lock(&moorechip->input_mutex);
+	ret = moorechip_update_input(moorechip);
+	mutex_unlock(&moorechip->input_mutex);
 	if (ret)
 		goto err;
 
@@ -1678,7 +1788,7 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	if (IS_ERR(moorechip->class)) {
 		ret = PTR_ERR(moorechip->class);
 		moorechip->class = NULL;
-		goto err;
+		goto err_remove_input;
 	}
 
 	joystick = device_create(moorechip->class, NULL, 0, NULL, "joystick");
@@ -1725,6 +1835,8 @@ err_destroy_class_device:
 err_destroy_class:
 	class_destroy(moorechip->class);
 	moorechip->class = NULL;
+err_remove_input:
+	moorechip_remove_input(moorechip);
 
 err:
 	return ret;
@@ -1740,6 +1852,8 @@ static void moorechip_joystick_remove(struct serdev_device *serdev)
 		device_destroy(moorechip->class, 0);
 		class_destroy(moorechip->class);
 	}
+
+	moorechip_remove_input(moorechip);
 }
 
 static int __maybe_unused moorechip_joystick_suspend(struct device *dev)
