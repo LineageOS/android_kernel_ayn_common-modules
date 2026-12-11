@@ -1692,7 +1692,8 @@ static int moorechip_joystick_probe(struct serdev_device *serdev)
 	device_create_file(joystick, &dev_attr_layout);
 	device_create_file(joystick, &dev_attr_triggers);
 	device_create_file(joystick, &dev_attr_triggers_type);
-	device_create_file(joystick, &dev_attr_digital_trigger_threshold);
+	if (!moorechip->digital_triggers)
+		device_create_file(joystick, &dev_attr_digital_trigger_threshold);
 	device_create_file(joystick, &dev_attr_ignore_mask);
 	device_create_file(joystick, &dev_attr_firmware_version);
 	if (moorechip->m0_key)
